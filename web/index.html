@@ -396,7 +396,7 @@
       <h2>磁盘占用与备份</h2>
       <p class="muted">数据都在本机：<code id="storageDirText">读取中…</code>。<span id="storageUsageInfo">正在统计…</span></p>
       <div class="form-grid three">
-        <label>每篇最多保存几张配图<input id="maxImages" type="number" min="0" max="60"><small>0 = 不限。只影响之后新归档的条目</small></label>
+        <label>每篇最多保存几张配图<input id="maxImages" type="number" min="0" max="60"><small>0 = 不限。按真正存下来的张数计；超出的图不下载，正文原位保留可点的原图地址，可在条目里一键补下。只影响之后新归档的条目</small></label>
         <label>原文快照压缩保存<select id="compressRaw"><option value="true">压缩（推荐，省八成多）</option><option value="false">不压缩</option></select><small>gzip 无损：阅读页和图片一个字节都不变</small></label>
         <label>每日数据库快照保留几份<input id="backupKeep" type="number" min="1" max="30"><small>每份约等于当前数据库大小</small></label>
       </div>
@@ -405,7 +405,7 @@
         <button id="storageRefresh" type="button">重新统计</button>
         <span id="backupInfo" class="muted">正在读…</span>
       </div>
-      <p class="muted">这三项改完要点页面底部的「保存全部设置」才生效；配图上限与压缩只作用于之后新归档的条目，已经躺在磁盘上的旧文件不会自己变小。要清旧账，用安装目录里的 <code>.venv\Scripts\python.exe</code> 跑一次 <code>scripts\compress_raw.py --apply</code>。</p>
+      <p class="muted">这三项改完要点页面底部的「保存全部设置」才生效；配图上限与压缩只作用于之后新归档的条目，已经躺在磁盘上的旧文件不会自己变小。要清旧账，用安装目录里的 <code>.venv\Scripts\python.exe</code> 跑一次 <code>scripts\compress_raw.py --apply</code>。旧条目缺的配图不用重新归档：在条目顶栏点「补下缺图」，或用 <code>scripts\backfill_images.py</code> 批量补。</p>
     </div>
 
     <div class="panel"><h2>企业微信「微信客服」收件口</h2><p class="muted">用于接收你从微信转发到客服会话的文章链接。企业 ID 和客服账号 ID 在「采集来源」的 wecom_kf 配置中填写；这里只保存专用 Secret。</p><label>微信客服 Secret（留空保持不变）<input id="wecomKfSecret" type="password" autocomplete="off"><small id="wecomKfSecretStatus"></small></label><p class="muted">电脑关机期间的消息可在最近 3 天内于下次启动时补拉；开机后每 30 秒检查一次。</p></div>

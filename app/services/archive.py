@@ -183,6 +183,21 @@ def _image_alt(tags: list[Any]) -> str:
     return ""
 
 
+def unstored_figure(tag: Any, index: int, url: str, reason: str) -> None:
+    """把「没能存到本地」的 <img> 换成一条可点的原图地址。
+
+    旧实现把超限的图片节点原样留在正文里：它的 src 是微信的 data: 占位，清洗时被
+    删掉，最后就是一堆空 <img>——读者只看到 alt 文本，图彻底没了。宁可少存文件，
+    也不能让正文出现「看不见的图」：地址还在，点一下就能回到原图，补下也能按
+    data-fig 认回位置。
+    """
+    link = tag.new_tag("a")
+    link["href"] = url
+    link["data-fig"] = str(index)
+    link.string = f"配图 {index + 1} 未存到本地（{reason}）· 点此打开原图"
+    tag.replace_with(link)
+
+
 def _sanitize(root: BeautifulSoup) -> None:
     for tag in root.select("script,style,iframe,form,input,button,noscript,svg,canvas,object,embed,meta,base,link"):
         tag.decompose()
@@ -194,8 +209,10 @@ def _sanitize(root: BeautifulSoup) -> None:
         tags.insert(0, root)
     for tag in tags:
         attrs = dict(tag.attrs)
+        # data-fig 是「这张图没存到本地」的占位标记，补下时靠它把图和正文位置对回去，
+        # 所以它必须活过清洗（其余 class/id/style 一律丢，免得带进微信的排版垃圾）。
         for attr in attrs:
-            if attr not in {"href", "src", "alt", "title", "colspan", "rowspan"}:
+            if attr not in {"href", "src", "alt", "title", "colspan", "rowspan", "data-fig"}:
                 del tag.attrs[attr]
         src = tag.get("src", "")
         if src and not src.startswith(("http://", "https://", "../../blobs/")):
@@ -588,18 +605,44 @@ async def archive_web(item: dict[str, Any]) -> dict[str, Any]:
         image_limit = int(settings.get("max_images_per_article") or 0)
     except (TypeError, ValueError):
         image_limit = 8
-    unique_images = list(url_tags.items())
-    if image_limit > 0:
-        unique_images = unique_images[:image_limit]
+    candidates = list(url_tags.items())
+    max_bytes = int(settings["max_image_mb"] * 1024 * 1024)
     semaphore = asyncio.Semaphore(4)
 
     async def bounded(url_image: str, index: int) -> dict[str, Any]:
         async with semaphore:
-            return await _download_image(url_image, index, int(settings["max_image_mb"] * 1024 * 1024))
+            return await _download_image(url_image, index, max_bytes)
 
-    images = await asyncio.gather(*(bounded(image_url, index) for index, (image_url, tags) in enumerate(unique_images)))
-    for (image_url, tags), image in zip(unique_images, images):
+    attempted: list[tuple[str, list[Any]]] = []
+    images: list[dict[str, Any]] = []
+    if image_limit <= 0:
+        attempted = candidates
+        images = list(await asyncio.gather(*(bounded(url_image, index)
+                                             for index, (url_image, _tags) in enumerate(candidates))))
+    else:
+        # 配额只该卡「真正存下来的张数」，不该卡「试过的张数」。旧实现先截前 N 个
+        # URL 再下载，一张微信空白占位图或一张 6 MB 的大图就白吃一个名额，长图文
+        # 常常没到上限就停——后面整段操作步骤的截图全变成空 <img>。这里按批往后
+        # 补位：只有落盘成功才计数，失败或空白图不占名额。
+        batch_size = max(1, min(8, image_limit))
+        attempt_cap = image_limit * 3 + 20
+        cursor = 0
+        saved = 0
+        while cursor < len(candidates) and saved < image_limit and len(attempted) < attempt_cap:
+            # 批大小按「还差几张」收窄：一批里多下下来的图会直接落进 blob，既白占
+            # 磁盘又让存下来的张数超过用户设的上限，和这个设置的本意相反。
+            batch = candidates[cursor:cursor + min(batch_size, image_limit - saved)]
+            cursor += len(batch)
+            offset = len(attempted)
+            results = await asyncio.gather(*(bounded(url_image, offset + position)
+                                             for position, (url_image, _tags) in enumerate(batch)))
+            attempted.extend(batch)
+            images.extend(results)
+            saved += sum(1 for image in results if image.get("local_path"))
+    unarchived: list[dict[str, Any]] = []
+    for (image_url, tags), image in zip(attempted, images):
         if image.get("skipped"):
+            # 空白占位、表情与分隔条：本来就不是文章内容，节点删掉，也不占配额。
             for tag in tags:
                 tag.decompose()
             continue
@@ -608,14 +651,28 @@ async def archive_web(item: dict[str, Any]) -> dict[str, Any]:
         alt = _image_alt(tags)
         if alt:
             image["alt"] = alt
+        if image.get("error"):
+            for tag in tags:
+                unstored_figure(tag, image["index"], image_url, "下载失败")
+            unarchived.append({"index": image["index"], "url": image_url, "alt": alt,
+                               "reason": f"下载失败：{str(image['error'])[:120]}"})
+            continue
         for tag in tags:
-            if image.get("relative_path"):
-                tag["src"] = image["relative_path"]
-            else:
-                tag["data-archive-error"] = image.get("error", "下载失败")[:180]
+            tag["src"] = image["relative_path"]
             for attr in ("data-src", "data-original", "srcset", "data-srcset", "loading"):
                 if attr in tag.attrs:
                     del tag[attr]
+    # 没轮到下载的候选（超限或尝试预算用尽）：正文里也要留一条可点的原图地址。
+    # 让图片「消失」比少存一个文件糟得多——教程类文章少一张截图，整步就没法照做。
+    for index, (image_url, tags) in enumerate(candidates):
+        if index < len(attempted):
+            continue
+        alt = _image_alt(tags)
+        for tag in tags:
+            unstored_figure(tag, index, image_url, "超出本篇配图上限")
+        unarchived.append({"index": index, "url": image_url, "alt": alt,
+                           "reason": f"超出本篇配图上限（{image_limit} 张）"})
+    unarchived.sort(key=lambda entry: entry["index"])
     skipped_images.extend({"url": image["url"], "reason": image["skipped"]}
                           for image in images if image.get("skipped"))
     _sanitize(root)
@@ -634,8 +691,18 @@ async def archive_web(item: dict[str, Any]) -> dict[str, Any]:
         completeness = "full_text_partial_images"
     else:
         completeness = "full_text"
-    metadata = {"images": kept_images, "warnings": [f"{len(failed)} 张图片下载失败"] if failed else [],
+    warnings: list[str] = []
+    if failed:
+        warnings.append(f"{len(failed)} 张图片下载失败，正文里保留了原图地址")
+    over = len(unarchived) - len(failed)
+    if over > 0:
+        warnings.append(f"另有 {over} 张配图超出每篇 {image_limit} 张的上限，没有下载；"
+                        f"正文里保留了原图地址，可在条目里一键补下")
+    metadata = {"images": kept_images, "warnings": warnings,
                 "archive_completeness": completeness, "archived_at": now_iso(), "final_url": response.url}
+    if unarchived:
+        # 补下就靠这份清单：正文序号 + 原图地址 + alt，一个都不丢。
+        metadata["unarchived_images"] = unarchived
     if skipped_images:
         metadata["skipped_images"] = skipped_images[:40]
     atomic_write(folder / "metadata.json", json.dumps(metadata, ensure_ascii=False, indent=2))
@@ -648,6 +715,168 @@ async def archive_item(item: dict[str, Any]) -> dict[str, Any]:
         from .video import archive_bilibili
         return await archive_bilibili(item)
     return await archive_web(item)
+
+
+# 一次补下的上限：一篇 300 张图的长教程全下要几分钟，请求一直挂着不合适。
+# 剩下的留在 metadata 里，用户可以再点一次。
+MAX_BACKFILL_IMAGES = 200
+
+
+def _missing_link(index: int, url: str) -> str:
+    return (f'<a href="{html.escape(url, quote=True)}" data-fig="{index}">'
+            f"配图 {index + 1} 未存到本地 · 点此打开原图</a>")
+
+
+def _adopt_missing_images(row: dict[str, Any], metadata: dict[str, Any], html_path: Path,
+                          write: bool = True) -> list[dict[str, Any]]:
+    """给旧归档补出「哪些图没存」的清单。
+
+    2026-11 之前的归档没有 unarchived_images，正文里只剩一堆空 <img>（src 是微信
+    的 data: 占位，清洗时被删）。raw 快照还在，按同样的 junk 规则重新解析候选，再
+    和 reader.html 里的 <img> 对齐。不能简单按「第 k 个 img = 第 k 个候选」：归档
+    时空白占位图被 decompose 掉了，节点会少，后面全体错位一张——补下就变成图文
+    不符。metadata.images 的 index 是归档时的候选序号，用它反推出哪些位置是空白
+    图，把候选压成「正文里真正出现过的图」再逐一对齐；长度对不上就干脆不补。
+    """
+    raw = read_raw_text(row.get("raw_path"))
+    if not raw:
+        return []
+    soup = BeautifulSoup(raw, "lxml")
+    root = soup.select_one("#js_content") or soup.find("article") or soup.find("main") or soup.body or soup
+    final_url = metadata.get("final_url") or row.get("url") or ""
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tag in root.find_all("img"):
+        source = tag.get("data-src") or tag.get("data-original") or tag.get("src")
+        if not source or source.startswith("data:"):
+            continue
+        absolute = urljoin(final_url, source)
+        if junk_image_reason(tag, absolute) or absolute in seen:
+            continue
+        seen.add(absolute)
+        candidates.append((absolute, _image_alt([tag])))
+    if not candidates:
+        return []
+    content = html_path.read_text(encoding="utf-8", errors="replace")
+    article = re.search(r"<article>(.*?)</article>", content, re.S)
+    if not article:
+        return []
+    body_start, body_end = article.start(1), article.end(1)
+    matches = [match for match in re.finditer(r"<img\b[^>]*>", content)
+               if body_start <= match.start() < body_end]
+    known = {int(image["index"]) for image in (metadata.get("images") or [])
+             if isinstance(image.get("index"), int)}
+    attempted = min(max(known) + 1, len(candidates)) if known else 0
+    skipped = {index for index in range(attempted) if index not in known}
+    visible = [index for index in range(len(candidates)) if index not in skipped]
+    with_src = sum(1 for match in matches if re.search(r"\bsrc=", match.group(0)))
+    saved = sum(1 for image in (metadata.get("images") or []) if image.get("local_path"))
+    if len(matches) != len(visible) or with_src != saved:
+        # 结构已经对不上（triage 删过节点、reader 被重建过），宁可这次不补，也不要
+        # 把图填到错位置——图文不符比缺图更难发现。
+        return []
+    pending: list[dict[str, Any]] = []
+    # 倒序替换：前面的偏移不受影响，不用重算位置。
+    for position in range(len(visible) - 1, -1, -1):
+        if re.search(r"\bsrc=", matches[position].group(0)):
+            continue
+        index = visible[position]
+        url_image, alt = candidates[index]
+        content = (content[:matches[position].start()] + _missing_link(index, url_image)
+                   + content[matches[position].end():])
+        pending.append({"index": index, "url": url_image, "alt": alt, "reason": "历史归档未保存"})
+    if pending and write:
+        atomic_write(html_path, content)
+    pending.reverse()
+    return pending
+
+
+async def backfill_images(db: Any, item_id: str, max_images: int = MAX_BACKFILL_IMAGES,
+                          allow_adopt: bool = False) -> dict[str, Any]:
+    """把「每篇最多存 N 张」截掉的配图补下来。
+
+    上限是为了省磁盘，不是为了让文章残缺。归档时超出上限的图都记在
+    metadata.unarchived_images 里（正文原位还留着可点的原图地址），这里按需下载、
+    回填正文，并更新 metadata——补不下来的继续留在清单里，随时可以再试。
+    """
+    from ..utils import json_loads, stable_json
+
+    row = db.one("SELECT id,url,html_path,raw_path,metadata_json FROM items WHERE id=?", (item_id,))
+    if not row:
+        raise ValueError("条目不存在")
+    html_path = Path(row.get("html_path") or "")
+    if not html_path.is_file():
+        raise ValueError("这篇还没有离线阅读页，先补全文再补配图")
+    metadata = json_loads(row.get("metadata_json"), {}) or {}
+    pending = [dict(entry) for entry in (metadata.get("unarchived_images") or []) if entry.get("url")]
+    if not pending:
+        # 旧归档没有清单，只能按 raw 快照反推位置。这条路带猜测成分，只在修历史
+        # 数据的脚本里显式打开；界面上点「补下缺图」永远不会去猜。
+        if not allow_adopt:
+            return {"saved": 0, "failed": 0, "remaining": 0, "complete": True}
+        pending = _adopt_missing_images(row, metadata, html_path)
+    if not pending:
+        return {"saved": 0, "failed": 0, "remaining": 0, "complete": True}
+
+    settings = get_settings()
+    max_bytes = int(settings["max_image_mb"] * 1024 * 1024)
+    semaphore = asyncio.Semaphore(4)
+
+    async def download(entry: dict[str, Any]) -> dict[str, Any]:
+        async with semaphore:
+            return await _download_image(entry["url"], int(entry["index"]), max_bytes)
+
+    existing = {image.get("url"): image for image in (metadata.get("images") or [])
+                if image.get("local_path")}
+    queued = [entry for entry in pending if entry["url"] not in existing][:max(0, int(max_images))]
+    results = await asyncio.gather(*(download(entry) for entry in queued)) if queued else []
+
+    saved: list[dict[str, Any]] = []
+    still: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for entry, image in zip(queued, results):
+        if image.get("local_path"):
+            image["alt"] = entry.get("alt") or image.get("alt") or ""
+            saved.append(image)
+            metadata.setdefault("images", []).append(image)
+        elif image.get("skipped"):
+            # 补下来才发现是空白占位/表情：本来就不是文章内容，正文里那条链接也一起
+            # 收掉，别让它一直顶在「还有 N 张没下来」里。
+            dropped.append(entry)
+        else:
+            still.append({**entry, "reason": str(image.get("error") or "下载失败")[:120]})
+    # 已经存过同 URL 的图（重新归档留下的）也把正文节点补上，别重复下载。
+    pending_urls = {entry["url"] for entry in pending}
+    saved.extend(image for url_image, image in existing.items() if url_image in pending_urls)
+    # 本次没轮到的（超过 MAX_BACKFILL_IMAGES 的）继续留着。
+    attempted = {entry["url"] for entry in queued}
+    still.extend(entry for entry in pending
+                 if entry["url"] not in attempted and entry["url"] not in existing)
+
+    if saved or dropped:
+        content = html_path.read_text(encoding="utf-8", errors="replace")
+        for image in saved:
+            relative = html.escape(str(image["relative_path"]), quote=True)
+            content = re.sub(r'<a[^>]*data-fig="%d"[^>]*>.*?</a>' % int(image["index"]),
+                             f'<img src="{relative}"/>', content, flags=re.S)
+        for entry in dropped:
+            content = re.sub(r'<a[^>]*data-fig="%d"[^>]*>.*?</a>' % int(entry["index"]), "",
+                             content, flags=re.S)
+        atomic_write(html_path, content)
+
+    metadata["unarchived_images"] = still
+    if not still:
+        metadata.pop("unarchived_images", None)
+    warnings = [text for text in (metadata.get("warnings") or []) if "配图" not in text]
+    if still:
+        warnings.append(f"还有 {len(still)} 张配图未存到本地，正文里保留了原图地址")
+    metadata["warnings"] = warnings
+    db.execute("UPDATE items SET metadata_json=? WHERE id=?", (stable_json(metadata), item_id))
+    sidecar = html_path.with_name("metadata.json")
+    if sidecar.parent.is_dir():
+        atomic_write(sidecar, json.dumps(metadata, ensure_ascii=False, indent=2))
+    return {"saved": len(saved), "failed": len(still), "dropped": len(dropped),
+            "remaining": len(still), "complete": not still}
 
 
 def drop_archived_images(db: Any, item_id: str, indexes: list[int], note: str = "") -> int:

@@ -1534,6 +1534,23 @@ async def retriage_images(item_id: str) -> dict[str, Any]:
     return {"dropped": int(dropped), "checked": True}
 
 
+@app.post("/api/items/{item_id}/backfill-images")
+async def backfill_item_images(item_id: str) -> dict[str, Any]:
+    """把被「每篇最多存 N 张」截掉的配图补下来。
+
+    Synchronous on purpose: the reader is looking at the hole in the article, and the
+    answer they need is「补了几张、还剩几张」.  图片本身早已在 metadata 里记着地址，
+    这一步只下载、不回原文页，也不碰精读。
+    """
+    if not db.one("SELECT id FROM items WHERE id=? AND excluded_at IS NULL", (item_id,)):
+        raise HTTPException(404, "条目不存在或已移出主资料库")
+    from .services.archive import backfill_images
+    try:
+        return await backfill_images(db, item_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 @app.post("/api/diagnostics/gone-detection")
 async def gone_detection() -> dict[str, Any]:
     """Prove the deleted-source detector works using links already in the library.

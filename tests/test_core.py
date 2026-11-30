@@ -1106,5 +1106,166 @@ class CoreTests(unittest.TestCase):
         self.assertEqual((result["text"] or "").strip(), "")
 
 
+class ImageBudgetTests(unittest.TestCase):
+    """配图上限卡的是磁盘上的文件，不是正文里的图。
+
+    旧实现先按 URL 截前 N 个再下载，一张空白占位图或 6 MB 大图就白吃一个名额，
+    长图文经常「没到上限就不存了」，后面整段步骤截图变成空 <img>——读者只看到
+    alt 文本。这里把三条底线钉住：按真正存下来的张数计、超限的图留原图地址、
+    补下能原位换回 <img>。
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=_temp_root())
+
+    def tearDown(self):
+        try:
+            self.temp.cleanup()
+        except BaseException:            # noqa: BLE001 - 删除垫片可能抛 SystemExit
+            pass
+
+    @staticmethod
+    def _html(count: int) -> str:
+        figures = "".join(
+            f"<p>第 {i} 步</p><img data-src='https://mmbiz.qpic.cn/mmbiz_png/F{i}/640?wx_fmt=png'"
+            f" data-w='1080' alt='配图{i}.png'>" for i in range(count))
+        return ("<html><head><meta property='og:title' content='长图文教程'></head><body>"
+                "<div id='js_content'><p>这是一篇讲操作步骤的长文，正文足够长，不会命中纯图分支。</p>"
+                + figures + "</div></body></html>")
+
+    @staticmethod
+    def _ok(index: int, url: str) -> dict:
+        return {"index": index, "url": url, "sha256": str(index) * 64,
+                "local_path": f"/tmp/fig{index}.png",
+                "relative_path": f"../../blobs/{index}/fig{index}.png", "bytes": 2000}
+
+    def _archive(self, count: int, limit: int, behave):
+        from types import SimpleNamespace
+        from app.services import archive
+        html = self._html(count)
+        response = SimpleNamespace(url="https://mp.weixin.qq.com/s/budget", content=html.encode(),
+                                   headers={"content-type": "text/html; charset=utf-8"}, status=200, text=html)
+        settings = {"max_images_per_article": limit, "max_image_mb": 6, "max_html_mb": 8,
+                    "storage": {"compress_raw": False}}
+
+        async def fake_image(url, index, max_bytes):
+            return behave(url, index)
+
+        with patch.object(archive, "request", new=AsyncMock(return_value=response)), \
+                patch.object(archive, "_download_image", new=AsyncMock(side_effect=fake_image)), \
+                patch.object(archive, "get_settings", return_value=settings), \
+                patch.object(archive, "item_directory", return_value=Path(self.temp.name) / "budget"):
+            return asyncio.run(archive.archive_web({"id": "b", "url": "https://mp.weixin.qq.com/s/budget",
+                                                    "metadata": {}}))
+
+    def test_cap_counts_files_actually_saved(self):
+        def behave(url, index):
+            if "/F0/" in url:
+                return {"index": index, "url": url, "skipped": "近似空白图"}
+            if "/F1/" in url:
+                return {"index": index, "url": url, "error": "HTTP 404"}
+            return self._ok(index, url)
+
+        result = self._archive(10, 3, behave)
+        saved = [image for image in result["metadata"]["images"] if image.get("local_path")]
+        self.assertEqual(len(saved), 3, "空白图和 404 不该吃掉名额")
+        self.assertEqual([image["index"] for image in saved], [2, 3, 4])
+
+    def test_over_limit_figures_stay_clickable_in_the_reader(self):
+        result = self._archive(8, 2, lambda url, index: self._ok(index, url))
+        metadata = result["metadata"]
+        self.assertEqual(len([i for i in metadata["images"] if i.get("local_path")]), 2)
+        self.assertEqual(len(metadata["unarchived_images"]), 6)
+        reader = (Path(self.temp.name) / "budget" / "reader.html").read_text(encoding="utf-8")
+        self.assertNotIn("<img/>", reader, "不能再留空 img")
+        self.assertEqual(reader.count("data-fig="), 6, "每张没存下来的图都要有一条原图地址")
+        self.assertIn("https://mmbiz.qpic.cn/mmbiz_png/F2/640", reader)
+
+    def test_backfill_puts_the_downloaded_figures_back_in_place(self):
+        from app.services import archive
+        result = self._archive(6, 1, lambda url, index: self._ok(index, url))
+        metadata = result["metadata"]
+        self.assertEqual(len(metadata["unarchived_images"]), 5)
+        reader_path = Path(self.temp.name) / "budget" / "reader.html"
+        row = {"id": "b", "url": "https://mp.weixin.qq.com/s/budget",
+               "html_path": str(reader_path),
+               "raw_path": str(Path(self.temp.name) / "budget" / "raw.html"),
+               "metadata_json": json.dumps(metadata, ensure_ascii=False)}
+
+        class FakeDB:
+            def one(self, sql, params):
+                return row
+
+            def execute(self, sql, params):
+                row["metadata_json"] = params[0]
+                return 1
+
+        async def fake_image(url, index, max_bytes):
+            return self._ok(index, url)
+
+        with patch.object(archive, "_download_image", new=AsyncMock(side_effect=fake_image)), \
+                patch.object(archive, "get_settings", return_value={"max_image_mb": 6}):
+            out = asyncio.run(archive.backfill_images(FakeDB(), "b"))
+
+        self.assertEqual(out["saved"], 5)
+        self.assertEqual(out["remaining"], 0)
+        reader = reader_path.read_text(encoding="utf-8")
+        self.assertNotIn("data-fig=", reader, "补完要把占位链接换回真正的 img")
+        self.assertEqual(reader.count("../../blobs/"), 6)
+        stored = json.loads(row["metadata_json"])
+        self.assertNotIn("unarchived_images", stored)
+
+
+    def test_legacy_archive_alignment_ignores_blank_placeholders(self):
+        """旧归档的空白图被删过节点，按位置硬凑会错位一张——必须用 index 反推。"""
+        from app.services import archive
+        folder = Path(self.temp.name) / "legacy"
+        folder.mkdir(parents=True)
+        (folder / "raw.html").write_text(self._html(5), encoding="utf-8")
+        reader_path = folder / "reader.html"
+        reader_path.write_text(
+            "<html><body><article>"
+            '<img src="../../blobs/0/fig0.png"/>'
+            '<img src="../../blobs/2/fig2.png"/>'
+            '<img src="../../blobs/3/fig3.png"/>'
+            "<img/></article><img id=\"viewerImg\" alt=\"\"></body></html>", encoding="utf-8")
+        images = [{"index": index,
+                   "url": f"https://mmbiz.qpic.cn/mmbiz_png/F{index}/640?wx_fmt=png",
+                   "local_path": f"/tmp/fig{index}.png",
+                   "relative_path": f"../../blobs/{index}/fig{index}.png"} for index in (0, 2, 3)]
+        row = {"id": "legacy", "url": "https://mp.weixin.qq.com/s/budget",
+               "html_path": str(reader_path), "raw_path": str(folder / "raw.html"),
+               "metadata_json": json.dumps({"images": images,
+                                            "final_url": "https://mp.weixin.qq.com/s/budget"})}
+
+        class FakeDB:
+            def one(self, sql, params):
+                return row
+
+            def execute(self, sql, params):
+                row["metadata_json"] = params[0]
+                return 1
+
+        async def fake_image(url, index, max_bytes):
+            return self._ok(index, url)
+
+        with patch.object(archive, "_download_image", new=AsyncMock(side_effect=fake_image)), \
+                patch.object(archive, "get_settings", return_value={"max_image_mb": 6}):
+            untouched = asyncio.run(archive.backfill_images(FakeDB(), "legacy"))
+        self.assertEqual(untouched["saved"], 0, "界面默认不许猜位置")
+        self.assertIn("<img/>", reader_path.read_text(encoding="utf-8"))
+        with patch.object(archive, "_download_image", new=AsyncMock(side_effect=fake_image)), \
+                patch.object(archive, "get_settings", return_value={"max_image_mb": 6}):
+            out = asyncio.run(archive.backfill_images(FakeDB(), "legacy", allow_adopt=True))
+
+        self.assertEqual(out["saved"], 1, "只该补第 5 张（F4），不能把 F1 的空位也算上")
+        self.assertEqual(out["remaining"], 0)
+        reader = reader_path.read_text(encoding="utf-8")
+        self.assertEqual(reader.count("../../blobs/"), 4)
+        self.assertNotIn("<img/>", reader)
+        stored = json.loads(row["metadata_json"])
+        self.assertEqual([image["index"] for image in stored["images"]], [0, 2, 3, 4])
+
+
 if __name__ == "__main__":
     unittest.main()
